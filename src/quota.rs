@@ -27,6 +27,17 @@ pub(crate) mod antigravity;
 #[path="native_auth.rs"]
 mod native_auth;
 
+/// 额度配置的诊断日志：%APPDATA%\Daozai\diagnostics\quota.log（GUI 没有控制台）。
+/// 只在读写异常时写一行，平时不产生任何输出。
+fn quota_log(message:String) {
+    use std::io::Write;
+    let dir=crate::model::config_dir().join("diagnostics");
+    if fs::create_dir_all(&dir).is_err(){return;}
+    if let Ok(mut file)=fs::OpenOptions::new().create(true).append(true).open(dir.join("quota.log")) {
+        let _=writeln!(file,"{} {}",chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),message);
+    }
+}
+
 pub struct Discovery {pub added:usize,pub notes:Vec<String>}
 pub(crate) const ZCODE_RECONNECT:&str="请用 GLM Coding Plan 套餐 Key 重新连接。ZCode 体验额度可在官方客户端查看。";
 impl Discovery {
@@ -112,8 +123,37 @@ impl Default for Config {fn default()->Self {Self{enabled:true,compact:true,sele
 impl Config {
     pub fn load()->Self {
         let path=crate::model::config_dir().join("ai-quota.json");
-        let Ok(raw)=fs::read(&path) else {return Self::default();};
-        serde_json::from_slice(&raw).ok().map(|v|Self::from_json(&v)).unwrap_or_default()
+        let backup=path.with_extension("json.bak");
+        match fs::read(&path) {
+            Ok(raw)=>match serde_json::from_slice::<Value>(&raw) {
+                Ok(value)=>{
+                    let config=Self::from_json(&value);
+                    // 能解析但没有账号：可能是被误覆盖，留痕并保留备份方便排查/恢复。
+                    if config.accounts.is_empty()&&Self::read_accounts(&backup).is_some(){
+                        quota_log("ai-quota.json 里没有账号，但 ai-quota.json.bak 还有：若确认是误清空可用备份恢复".into());
+                    }
+                    config
+                }
+                Err(error)=>{
+                    quota_log(format!("ai-quota.json 解析失败：{error}"));
+                    Self::read_accounts(&backup).unwrap_or_else(||{
+                        quota_log("备份不可用，本次使用默认额度配置".into());
+                        Self::default()
+                    })
+                }
+            },
+            Err(error)=>{
+                if error.kind()!=std::io::ErrorKind::NotFound {quota_log(format!("ai-quota.json 读取失败：{error}"));}
+                Self::default()
+            }
+        }
+    }
+    /// 只有「文件可读、能解析、且确实带账号」才算可用配置；其余一律返回 None。
+    fn read_accounts(path:&Path)->Option<Self>{
+        let raw=fs::read(path).ok()?;
+        let value:Value=serde_json::from_slice(&raw).ok()?;
+        let config=Self::from_json(&value);
+        (!config.accounts.is_empty()).then_some(config)
     }
     fn from_json(v:&Value)->Self {
         let accounts:Vec<_>=v["accounts"].as_array().into_iter().flatten().filter_map(|a|Some(Account{
@@ -144,8 +184,23 @@ impl Config {
     pub fn save(&self) {let _=self.save_checked();}
     pub(crate) fn save_checked(&self)->Result<(),String>{
         let dir=crate::model::config_dir();fs::create_dir_all(&dir).map_err(|_|"无法创建额度配置目录")?;
+        let path=dir.join("ai-quota.json");
+        let backup=dir.join("ai-quota.json.bak");
         let raw=serde_json::to_vec_pretty(&self.json()).map_err(|_|"无法生成额度配置")?;
-        crate::model::atomic_write(&dir.join("ai-quota.json"),&raw).map_err(|_|"无法保存额度配置，原账号未变更".into())
+        // 把账号列表写空之前，先把磁盘上原有的账号另存一份：一次误覆盖不该永久丢账号。
+        if self.accounts.is_empty() {
+            if let Some(previous)=Self::read_accounts(&path) {
+                if let Ok(previous)=serde_json::to_vec_pretty(&previous.json()) {
+                    let stamp=chrono::Local::now().format("%Y%m%d-%H%M%S");
+                    let _=crate::model::atomic_write(&backup,&previous);
+                    let _=crate::model::atomic_write(&dir.join(format!("ai-quota.lost-{stamp}.json")),&previous);
+                    quota_log(format!("账号列表被清空，原配置已备份到 ai-quota.lost-{stamp}.json"));
+                }
+            }
+        }
+        crate::model::atomic_write(&path,&raw).map_err(|_|"无法保存额度配置，原账号未变更".to_string())?;
+        if !self.accounts.is_empty() {let _=crate::model::atomic_write(&backup,&raw);}
+        Ok(())
     }
     pub fn add(&mut self,provider:Provider,alias:String,source:PathBuf)->Result<(),String>{
         if provider.api_key(){return Err("请使用 API Key 连接，无需登录 JSON".into());}
@@ -619,6 +674,30 @@ fn fetch_subscription_at(agent:&ureq::Agent,account:&Account,url:&str)->Result<S
 
 #[cfg(test)] mod tests {
     use super::*;
+
+    /// 账号列表被写成空之前必须先落一份备份；配置文件损坏时从备份把账号恢复回来。
+    #[test]
+    fn clearing_accounts_keeps_a_backup_and_a_corrupt_file_recovers_from_it() {
+        let _guard=crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error|error.into_inner());
+        let dir=std::env::temp_dir().join(format!("daozai-quota-backup-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let previous=std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::set_var("DAOZAI_DATA_DIR",&dir);
+        let config=Config::from_json(&json!({"accounts":[{"id":"DeepSeek-a","provider":"DeepSeek","alias":"DeepSeek","source":"","slot":"a"}]}));
+        config.save_checked().unwrap();
+        assert_eq!(Config::load().accounts.len(),1,"正常保存后应能读回账号");
+        Config::default().save_checked().unwrap();
+        assert!(Config::load().accounts.is_empty(),"清空账号后主文件应为空");
+        let backups=fs::read_dir(&dir).unwrap().flatten().filter(|entry|entry.file_name().to_string_lossy().starts_with("ai-quota.lost-")).count();
+        assert_eq!(backups,1,"清空账号前必须留一份可恢复的备份");
+        assert_eq!(Config::read_accounts(&dir.join("ai-quota.json.bak")).map(|config|config.accounts.len()),Some(1),"最近的账号必须留在 ai-quota.json.bak");
+        fs::write(dir.join("ai-quota.json"),b"{ damaged").unwrap();
+        let recovered=Config::load().accounts.len();
+        match previous{Some(previous)=>std::env::set_var("DAOZAI_DATA_DIR",previous),None=>std::env::remove_var("DAOZAI_DATA_DIR")}
+        let _=fs::remove_dir_all(&dir);
+        assert_eq!(recovered,1,"配置损坏时必须从备份恢复账号");
+    }
 
     #[test]
     fn antigravity_reconnect_preserves_preferences_and_refuses_old_cache() {

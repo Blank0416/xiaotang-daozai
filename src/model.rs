@@ -80,6 +80,12 @@ pub fn config_dir() -> PathBuf {
     if let Ok(root) = std::env::var("DAOZAI_DATA_DIR") {
         return PathBuf::from(root);
     }
+    // 单元测试绝不能落到用户真实的数据目录：测试进程里 DAOZAI_DATA_DIR 是进程级
+    // 变量，多个测试并行设置/还原它，空档期里任意一次保存都会写进用户的
+    // %APPDATA%\Daozai（ai-quota.json 被测试夹具覆盖 = 用户的额度账号消失）。
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("daozai-unit-tests-{}", std::process::id()));
+    }
     env_dir("APPDATA").join("Daozai")
 }
 
@@ -1116,6 +1122,21 @@ pub fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 单元测试的默认数据目录必须落在临时目录里，绝不能指向用户真实的
+    /// %APPDATA%\Daozai —— 测试进程里 DAOZAI_DATA_DIR 是进程级变量，并行测试
+    /// 设置/还原的空档期里任何一次保存都会覆盖用户真实配置（曾把用户的
+    /// ai-quota.json 账号列表写成空）。
+    #[test]
+    fn unit_test_data_dir_never_points_at_the_real_profile() {
+        let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var_os("DAOZAI_DATA_DIR");
+        std::env::remove_var("DAOZAI_DATA_DIR");
+        let dir = config_dir();
+        match previous { Some(previous) => std::env::set_var("DAOZAI_DATA_DIR", previous), None => std::env::remove_var("DAOZAI_DATA_DIR") }
+        assert!(dir.starts_with(std::env::temp_dir()), "测试数据目录必须落在临时目录：{}", dir.display());
+        assert!(dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("daozai-unit-tests-")), "测试数据目录名不对：{}", dir.display());
+    }
 
     #[test]
     fn performance_temperature_preserves_legacy_selection_and_saves_disabled_state() {

@@ -4,6 +4,14 @@
 每个 **tag = 一版**，对应 Releases 里的一条记录（附该版可执行文件），历史版本可随时回退下载。
 版本号跟随上游（当前 `0.6.73`），用 `alarm-test-N` 后缀区分测试迭代。
 
+## alarm-test-25（更新后额度账号消失：测试不再写真实数据目录 + 配置自愈）
+
+- 用户：「为啥每次更新了我的 deepseek 的岛仔查询 api 就掉了，要重新配一个」。**根因是测试污染，不是账号过期**：单元测试进程里 `DAOZAI_DATA_DIR` 是**进程级**环境变量，doubao / ui_tests 等测试各自 `set_var` 后还原，并行跑时空档期里任意一次额度配置保存都会落到用户真实的 `%APPDATA%\Daozai\ai-quota.json`。测试态 `QuotaState::load()` 又直接返回默认值（账号为空），于是每跑一遍全量测试，用户的账号列表就被写成 `{"accounts": []}` —— 凭据管理器里的 Key 还在，界面上就是「API 掉了，要重新配一个」。
+- 实测证据：全量测试跑完，真实 `ai-quota.json` 的 md5 从 `c4d83405…`（1 个 DeepSeek 账号）变成 `07415463…`（被写成测试夹具「测试豆包」账号），复现稳定。
+- 修复（`src/model.rs`）：`config_dir()` 在测试构建（`cfg!(test)`）且未显式指定 `DAOZAI_DATA_DIR` 时返回 `%TEMP%\daozai-unit-tests-<pid>`，任何测试都不可能再写进用户真实目录。
+- 修复（`src/quota.rs`）：`Config::load()` 主文件损坏时从 `ai-quota.json.bak` 恢复账号；读到空账号但备份里还有账号时写 `diagnostics/quota.log` 留痕。`save_checked()` 把账号写空之前，先把磁盘上原有账号另存为 `ai-quota.json.bak` 与 `ai-quota.lost-<时间戳>.json`，正常保存也会刷新 `.bak`。
+- 新增回归测试：`model::tests::unit_test_data_dir_never_points_at_the_real_profile`（测试数据目录必须在临时目录）、`quota::tests::clearing_accounts_keeps_a_backup_and_a_corrupt_file_recovers_from_it`（清空前留备份、损坏后从备份恢复）。
+
 ## alarm-test-24（合并上游 v0.6.73：无线外设电量、插件集市、歌词校准；页面 12 项）
 
 - 把上游 v0.6.66 → v0.6.73（40+ 提交）合进闹钟分支，带回：无线接收器电量读取（ROG 魔导士、雷柏 VT9 Pro Mini、迈从 G87 V3 / Z75、ATK 8K 共用接收器、LAMZU 型号误判、Haute 4DS 手柄图标、VGN V98 Pro V4、X87 V2、ZH980 等）、插件集市上新提示与停用确认、LRC 文件自带歌词时间校准（波点 / 酷我）、电量组件驱动目录超限导致的启动失败修复。
