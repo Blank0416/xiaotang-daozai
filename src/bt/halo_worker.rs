@@ -45,7 +45,7 @@ const MAX_DEVICES: usize = 512;
 const CHECK: Duration = Duration::from_millis(100);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_TIMEOUT: Duration = Duration::from_secs(30);
-const POLL_INTERVAL: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 // 关闭后立刻开启时，旧组件先完成退出，避免两个实例同时采集。
 static COMPONENT: Mutex<()> = Mutex::new(());

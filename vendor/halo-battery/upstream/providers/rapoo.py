@@ -78,6 +78,10 @@ VT7_RECEIVER = 0x1413      # the mouse's 2.4 GHz receiver
 VT9_PRO_RECEIVER = 0x185A  # older VT9 Pro, passive BB family from issue #109
 # 雷柏 V 系列驱动 1.6.29 的 VT9PRO_MINI_WIRELESS 项。
 VT9_PRO_MINI_RECEIVER = 0x1861
+# A bare 2.4 GHz gaming receiver ("Rapoo Gaming Device", 24ae:146e). Its FF00:0002
+# collection pushes the same 07 report as the VT series; measured on a real unit:
+# 07 40 00 40 06 40 06 01 64 ... -> state 0x01 (on battery), level 0x64 (100 %).
+GAMING_RECEIVER = 0x146E
 # A HUB 的 07 号通知，同一布局已在 VT3S 的 FF00:0002 上实测。
 # https://github.com/wushuai0802/myfinder-device-battery/issues/120
 PASSIVE_VT = {0x1411: "雷柏 VT3S", 0x1417: "雷柏 VT3 MAX", 0x1466: "雷柏 VT9 V2"}
@@ -92,6 +96,7 @@ PIDS = {
     V700DIY_RECEIVER: ("Rapoo V700DIY-98", "keyboard", V700DIY_KEYBOARD),
     V700DIY_KEYBOARD: ("Rapoo V700DIY-98", "keyboard", V700DIY_KEYBOARD),
     0x14A9: ("Rapoo VT9 Pro V2", "mouse", 0x14A9),
+    GAMING_RECEIVER: ("雷柏 2.4G 无线鼠标", "mouse", GAMING_RECEIVER),
     VT9_PRO_RECEIVER: ("Rapoo VT9 Pro", "mouse", VT9_PRO_RECEIVER),
     VT9_PRO_MINI_RECEIVER: ("雷柏 VT9 Pro Mini", "mouse", VT9_PRO_MINI_RECEIVER),
     **{pid: (name, "mouse", pid) for pid, name in PASSIVE_VT.items()},

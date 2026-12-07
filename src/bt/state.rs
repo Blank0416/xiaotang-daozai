@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration,Instant};
 
-pub const FRESH_FOR:Duration=Duration::from_secs(180);
+pub const FRESH_FOR:Duration=Duration::from_secs(60);
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum DeviceKind {

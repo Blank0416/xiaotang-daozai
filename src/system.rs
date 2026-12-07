@@ -52,12 +52,20 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
         let mut current=Observation{system:initial,input,fullscreen:None};
         let mut delivered=None;
         let mut sampled=crate::poll_clock::PollClock::default();
+        // 音量单独快轮询：网络/大写锁定这些重活仍按 500ms 走，音量要跟上系统快捷键。
+        let mut audio_at=sampled;
         let mut input_at=sampled;
         loop {
             let identity=crate::input::State::identity();
             let changed=identity.map(|state|(state.context,state.layout))!=current.input.map(|state|(state.context,state.layout));
             if changed || crate::input::switch_recent() || input_at.ready(std::time::Duration::from_secs(1)){
                 current.input=crate::input::State::read();input_at=crate::poll_clock::PollClock::now();
+            }
+            if audio_at.ready(std::time::Duration::from_millis(60)){
+                let (volume, endpoint) = unsafe { audio_fast() };
+                if volume.is_some() { current.system.volume = volume; }
+                if endpoint.is_some() { current.system.audio_endpoint = endpoint; }
+                audio_at=crate::poll_clock::PollClock::now();
             }
             if sampled.ready(std::time::Duration::from_millis(500)){
                 current.system=Snapshot::read();current.fullscreen=fullscreen();sampled=crate::poll_clock::PollClock::now();
@@ -69,7 +77,7 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
                     Err(mpsc::TrySendError::Full(_))=>{},
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }).ok();
     rx
@@ -132,6 +140,43 @@ impl Snapshot {
         out
     }
 }
+thread_local! {
+    /// 60ms 级音量轮询复用已激活的音量接口：默认设备没变就不重新 Activate。
+    static VOLUME_FAST: std::cell::RefCell<Option<(String, IAudioEndpointVolume)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 轻量读音量：只取默认输出设备的音量与静音；设备没变时复用线程内缓存。
+unsafe fn audio_fast() -> (Option<(u32, bool)>, Option<String>) {
+    let Ok(device) = audio_device() else { return (None, None) };
+    let endpoint = device.GetId().ok().and_then(|id| {
+        let text = id.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as _));
+        text
+    });
+    let volume = VOLUME_FAST.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let (Some((cached, iface)), Some(current)) = (slot.as_ref(), endpoint.as_ref()) {
+            if cached == current {
+                return Some(iface.clone());
+            }
+        }
+        let iface = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+        *slot = match (iface.as_ref(), endpoint.as_ref()) {
+            (Some(iface), Some(id)) => Some((id.clone(), iface.clone())),
+            _ => None,
+        };
+        iface
+    });
+    let reading = volume.and_then(|a| {
+        Some((
+            (a.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as u32,
+            a.GetMute().ok()?.as_bool(),
+        ))
+    });
+    (reading, endpoint)
+}
+
 unsafe fn audio_device() -> Result<IMMDevice> {    thread_local! {static INITIALIZED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
     INITIALIZED.with(|v| {
         if !v.replace(true) {

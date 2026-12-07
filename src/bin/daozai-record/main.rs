@@ -789,6 +789,28 @@ fn page_check() {
     let page: usize = std::env::args().nth(2).and_then(|a| a.parse().ok()).unwrap_or(4);
     let dest = std::env::args().nth(3).unwrap_or_else(|| "page-preview".into());
     std::fs::create_dir_all(&dest).unwrap();
+    if std::env::args().any(|a| a == "--plugins") {
+        // 复现线上底栏：把本机真实安装的本地插件记录拷进临时数据目录，
+        // 快捷切换图标带的配色只有装了 navigation.shortcuts 插件才会出现。
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            let src = std::path::PathBuf::from(roaming).join("Daozai").join("local-plugins");
+            let dst = data.join("local-plugins");
+            std::fs::create_dir_all(&dst).unwrap();
+            if let Ok(entries) = std::fs::read_dir(&src) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+                    if name.starts_with("local-") && name.ends_with(".json") {
+                        let _ = std::fs::copy(&path, dst.join(&name));
+                    }
+                }
+            }
+            // 线上底栏最挤的情况：页面全开 + 插件状态页，一起复现。
+            let island = std::env::var("DAOZAI_DEBUG_ISLAND").unwrap_or_else(|_| "100".into());
+            std::fs::write(data.join("settings.txt"),
+                format!("pet=1\nminimal=0\nshow_page_shortcuts=1\nvisible_pages=111111111111\nisland_size={island}\n")).unwrap();
+        }
+    }
     if std::env::args().any(|a| a == "--empty") {
         std::fs::write(data.join("todo.txt"), "").unwrap();
         std::fs::write(data.join("alarms.txt"), "").unwrap();
@@ -812,16 +834,48 @@ fn page_check() {
         today = "2026-11-14".into();
         date_label = "11月14日 周六".into();
     }
+    // 无线设备自检：注入与真实机器一致的三台 2.4G 设备（耳机/鼠标/键盘），
+    // 页面渲染、常驻条与卡片都走线上同一条代码路径。
+    let mut demo_bt: Vec<daozai::bt::Device> = Vec::new();
+    if std::env::args().any(|a| a == "--wireless-demo") {
+        fn dev(id: &str, name: &str, level: u8, kind: daozai::bt::DeviceKind) -> daozai::bt::Device {
+            let mut d = daozai::bt::Device::default();
+            d.id = id.into();
+            d.name = name.into();
+            d.battery = Some(level);
+            d.kind = kind;
+            d.connected = true;
+            let now = std::time::Instant::now();
+            let charging = match kind {
+                daozai::bt::DeviceKind::Keyboard | daozai::bt::DeviceKind::Headphones => Some(true),
+                _ => Some(false),
+            };
+            d.reading = Some(daozai::bt::BatteryReading {
+                percent: level,
+                source: daozai::bt::BatterySource::UsbReceiver,
+                observed: now,
+                value_since: now,
+                charging,
+                approximate: matches!(kind, daozai::bt::DeviceKind::Mouse),
+            });
+            d
+        }
+        demo_bt = vec![
+            dev("usb:USB\\VID_1532&PID_0A55\\DEMO", "雷蛇 BlackShark V3 Pro Xbox 耳机", 56, daozai::bt::DeviceKind::Headphones),
+            dev("usb:USB\\VID_24AE&PID_146E\\DEMO", "雷柏 2.4G 无线鼠标", 100, daozai::bt::DeviceKind::Mouse),
+            dev("usb:USB\\VID_0B05&PID_1AD0\\DEMO", "ROG 影魔键盘", 100, daozai::bt::DeviceKind::Keyboard),
+        ];
+    }
     let ctx = egui::Context::default();
     let mut app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 45.0 });
     if let Ok(date) = NaiveDate::parse_from_str(&today, "%Y-%m-%d") { app.select_calendar_day(date); }
-    let mut ras = raster::Raster::new(1280, 380);
+    let mut ras = raster::Raster::new(1280, 480);
     let mut rgba = vec![];
     for frame in 0..40 {
         let t = frame as f64 / 60.0;
-        let env = Env { t, clock: now_clock.clone(), today: today.clone(), date: date_label.clone(), battery: Some(76), charging: true, cursor: None, idle_seconds: Some(0.0), ..Default::default() };
+        let env = Env { t, clock: now_clock.clone(), today: today.clone(), date: date_label.clone(), battery: Some(76), charging: true, cursor: None, idle_seconds: Some(0.0), bt: demo_bt.clone(), bt_ready: true, ..Default::default() };
         app.show_page(page);
-        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 190.0))), time: Some(t), viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(2.0), ..Default::default() })).collect(), ..Default::default() };
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 240.0))), time: Some(t), viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(2.0), ..Default::default() })).collect(), ..Default::default() };
         let output = ctx.run(raw, |ctx| { egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(23, 28, 45))).show(ctx, |ui| { let win = ui.max_rect(); app.frame(ui, win, &env); }); });
         ras.update_textures(&output.textures_delta);
         if frame == 39 {

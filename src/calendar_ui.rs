@@ -286,7 +286,7 @@ impl App {
         self.request_calendar_month(false);
     }
 
-    pub(crate) fn select_calendar_day(&mut self, day:NaiveDate) {
+    pub fn select_calendar_day(&mut self, day:NaiveDate) {
         self.calendar.view.day=day;
         self.calendar.view.show_ended=day<chrono::Local::now().date_naive();
         self.calendar.view.focus=None;

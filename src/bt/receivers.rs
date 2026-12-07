@@ -445,6 +445,7 @@ fn enhanced_icon_kind(kind: &str) -> Option<DeviceKind> {
 fn merge_enhanced(
     devices: &[Device],
     snapshot: &halo_worker::Snapshot,
+    previous: &[Device],
     started: Instant,
     now: Instant,
 ) -> Option<Vec<Device>> {
@@ -465,47 +466,80 @@ fn merge_enhanced(
             .or_default()
             .insert(&observed.key, observed);
     }
-    if grouped.is_empty() {
-        return None;
-    }
-    let mut merged = Vec::with_capacity(devices.len());
-    for receiver in devices {
-        let records = receiver
-            .id
-            .strip_prefix("usb:")
-            .and_then(|id| grouped.get(id));
-        let Some(records) = records.filter(|_| receiver.reading.is_none()) else {
-            merged.push(receiver.clone());
+    // 组件按自己的节奏轮询，有些轮次只会回缓存读数（fresh=false）。这时沿用
+    // 上一轮展开出来的设备读数并标成近似，免得卡片在「48%」和「已连接」之间跳。
+    let mut sticky: BTreeMap<&str, Vec<&Device>> = BTreeMap::new();
+    for device in previous {
+        let Some(id) = device.id.strip_prefix("usb:") else {
             continue;
         };
-        for observed in records.values() {
-            let mut device = receiver.clone();
-            // 同一接收器的其他设备暂时离线时，仍按设备自己的标识跟踪电量。
-            device.id.push('#');
-            device.id.push_str(&observed.key);
-            device.name.clone_from(&observed.name);
-            device.receiver_icon_kind = enhanced_icon_kind(&observed.kind);
-            device.battery = observed.level;
-            device.reading = observed
-                .level
-                .zip(observed.sampled_at)
-                .map(|(percent, sampled)| {
-                    let mut reading = BatteryReading::new(
-                        percent,
-                        BatterySource::UsbReceiver,
-                        sampled,
-                        observed.charging,
-                    );
-                    reading.approximate = observed.approximate;
-                    reading
-                });
-            if device.reading.is_none() {
-                device.charging_only = observed.charging.zip(observed.sampled_at);
-            }
-            merged.push(device);
+        let Some((instance, _)) = id.split_once('#') else {
+            continue;
+        };
+        if !device.reading.as_ref().is_some_and(|reading| {
+            now.saturating_duration_since(reading.observed) <= LAST_KNOWN_FOR
+        }) {
+            continue;
         }
+        sticky.entry(instance).or_default().push(device);
     }
-    Some(merged)
+    if grouped.is_empty() && sticky.is_empty() {
+        return None;
+    }
+    let mut expanded = false;
+    let mut merged = Vec::with_capacity(devices.len());
+    for receiver in devices {
+        let instance = receiver.id.strip_prefix("usb:");
+        let records = instance.and_then(|id| grouped.get(id));
+        if let Some(records) = records.filter(|_| receiver.reading.is_none()) {
+            expanded = true;
+            for observed in records.values() {
+                let mut device = receiver.clone();
+                // 同一接收器的其他设备暂时离线时，仍按设备自己的标识跟踪电量。
+                device.id.push('#');
+                device.id.push_str(&observed.key);
+                device.name.clone_from(&observed.name);
+                device.receiver_icon_kind = enhanced_icon_kind(&observed.kind);
+                device.battery = observed.level;
+                device.reading = observed
+                    .level
+                    .zip(observed.sampled_at)
+                    .map(|(percent, sampled)| {
+                        let mut reading = BatteryReading::new(
+                            percent,
+                            BatterySource::UsbReceiver,
+                            sampled,
+                            observed.charging,
+                        );
+                        reading.approximate = observed.approximate;
+                        reading
+                    });
+                if device.reading.is_none() {
+                    device.charging_only = observed.charging.zip(observed.sampled_at);
+                }
+                merged.push(device);
+            }
+            continue;
+        }
+        if receiver.reading.is_none() {
+            if let Some(stale) = instance.and_then(|id| sticky.get(id)) {
+                expanded = true;
+                for last in stale {
+                    let mut device = (*last).clone();
+                    if let Some(reading) = device.reading.as_mut() {
+                        // 设备休眠时问不到充电状态，别拿旧状态冒充。
+                        reading.charging = None;
+                        reading.approximate = true;
+                    }
+                    device.charging_only = None;
+                    merged.push(device);
+                }
+                continue;
+            }
+        }
+        merged.push(receiver.clone());
+    }
+    expanded.then_some(merged)
 }
 
 fn run_scans(
@@ -523,6 +557,8 @@ fn run_scans(
     let mut instances = None;
     let mut latest: Option<Vec<Device>> = None;
     let mut published = None;
+    let mut known: BTreeMap<String, KnownBattery> = BTreeMap::new();
+    let mut last_enhanced: Vec<Device> = Vec::new();
     let mut battery = usb_battery::Poller::new();
     let mut enhancement = Enhancement::default();
     let mut arrivals = BTreeMap::new();
@@ -599,9 +635,14 @@ fn run_scans(
             battery.poll(devices, now, |id| enhancement.blocks_native(id));
             let enhanced = enhancement
                 .snapshot(now)
-                .and_then(|snapshot| merge_enhanced(devices, &snapshot, enhancement.started?, now));
-            let devices = enhanced.as_ref().unwrap_or(devices);
-            if published.as_ref() != Some(devices) {
+                .and_then(|snapshot| {
+                    merge_enhanced(devices, &snapshot, &last_enhanced, enhancement.started?, now)
+                });
+            if let Some(enhanced) = &enhanced {
+                last_enhanced.clone_from(enhanced);
+            }
+            let devices = carry_last_known(enhanced.unwrap_or_else(|| devices.clone()), &mut known, now);
+            if published.as_ref() != Some(&devices) {
                 match tx.try_send(devices.clone()) {
                     Ok(()) => {
                         published = Some(devices.clone());
@@ -616,6 +657,52 @@ fn run_scans(
             next_scan = Instant::now();
         }
     }
+}
+
+/// 上一次读到的接收器电量。设备休眠、组件这一轮没答时用它顶一下，
+/// 免得卡片在「46%」和「已连接」之间来回跳。
+struct KnownBattery {
+    battery: u8,
+    reading: BatteryReading,
+}
+
+/// 读数缺失的接收器沿用上一次读数（最多 15 分钟），并标成近似：
+/// UI 会显示「≈」和变灰，看得出这不是刚读到的。
+/// 雷柏这类只在活动时推送的接收器休眠后不再上报，窗口太短会让卡片
+/// 在「99%」和「已连接」之间来回跳。
+const LAST_KNOWN_FOR: Duration = Duration::from_secs(900);
+
+fn carry_last_known(
+    devices: Vec<Device>,
+    known: &mut BTreeMap<String, KnownBattery>,
+    now: Instant,
+) -> Vec<Device> {
+    let mut out = Vec::with_capacity(devices.len());
+    for mut device in devices {
+        if device.kind == DeviceKind::Receiver24G {
+            match (device.battery, device.reading.clone()) {
+                (Some(battery), Some(reading)) => {
+                    known.insert(device.id.clone(), KnownBattery { battery, reading });
+                }
+                _ => {
+                    let previous = known.get(&device.id).filter(|previous| {
+                        now.saturating_duration_since(previous.reading.observed) <= LAST_KNOWN_FOR
+                    });
+                    if let Some(previous) = previous {
+                        device.battery = Some(previous.battery);
+                        let mut reading = previous.reading.clone();
+                        reading.approximate = true;
+                        device.reading = Some(reading);
+                    }
+                }
+            }
+        }
+        out.push(device);
+    }
+    known.retain(|_, previous| {
+        now.saturating_duration_since(previous.reading.observed) <= LAST_KNOWN_FOR
+    });
+    out
 }
 
 #[cfg(test)]
@@ -660,7 +747,7 @@ mod tests {
         };
         assert_eq!(worker_receiver(&first.id).unwrap().usb_instance, FIRST);
         let merged =
-            merge_enhanced(&[first.clone(), second.clone()], &snapshot, started, now).unwrap();
+            merge_enhanced(&[first.clone(), second.clone()], &snapshot, &[], started, now).unwrap();
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].id, format!("{}#A", first.id));
         assert_eq!(merged[0].battery, Some(0));
@@ -674,12 +761,12 @@ mod tests {
 
         snapshot.devices[1].online = Some(false);
         let only_first =
-            merge_enhanced(std::slice::from_ref(&first), &snapshot, started, now).unwrap();
+            merge_enhanced(std::slice::from_ref(&first), &snapshot, &[], started, now).unwrap();
         assert_eq!(only_first, merged[..1]);
 
         snapshot.devices[0].sampled_at = Some(started - Duration::from_millis(1));
         snapshot.devices[1].online = Some(true);
-        let only_second = merge_enhanced(&[first], &snapshot, started, now).unwrap();
+        let only_second = merge_enhanced(&[first], &snapshot, &[], started, now).unwrap();
         assert_eq!(only_second, merged[1..2]);
     }
 
@@ -701,11 +788,73 @@ mod tests {
             observed: now,
             devices: vec![reading],
         };
-        let merged = merge_enhanced(&devices, &snapshot, now, now).unwrap();
+        let merged = merge_enhanced(&devices, &snapshot, &[], now, now).unwrap();
         assert_eq!(merged[0].name, "佐赫 ZH980");
         assert_eq!(merged[0].icon_kind(), DeviceKind::Keyboard);
         assert_eq!(merged[0].battery, None);
         assert_eq!(merged[0].charging_only, None);
+    }
+
+    #[test]
+    fn empty_poll_keeps_the_previous_enhanced_reading_as_approximate() {
+        const INSTANCE: &str = r"USB\VID_0B05&PID_1AD0\SPEEDNOVA";
+        let devices = receiver_snapshot_with_product(None, [INSTANCE], |_| Some("接收器".into()));
+        let now = Instant::now();
+        let mut reading: halo_worker::Reading = serde_json::from_value(json!({
+            "key": "keyboard", "name": "ROG 影魔键盘", "kind": "keyboard",
+            "level": 100, "charging": true, "online": true,
+            "vid": 0x0B05, "pid": 0x1AD0, "usb_instance": INSTANCE,
+            "fresh": true, "age_ms": 0
+        }))
+        .unwrap();
+        reading.sampled_at = Some(now);
+        let snapshot = halo_worker::Snapshot {
+            generation: 1,
+            observed: now,
+            devices: vec![reading],
+        };
+        let first = merge_enhanced(&devices, &snapshot, &[], now, now).unwrap();
+        assert_eq!(first[0].battery, Some(100));
+        assert_eq!(first[0].name, "ROG 影魔键盘");
+
+        // 组件这一轮只回缓存读数（0 台）时，沿用上一轮并标成近似。
+        let later = now + Duration::from_secs(30);
+        let empty = halo_worker::Snapshot {
+            generation: 2,
+            observed: later,
+            devices: Vec::new(),
+        };
+        let second = merge_enhanced(&devices, &empty, &first, now, later).unwrap();
+        assert_eq!(second[0].battery, Some(100));
+        assert!(second[0].reading.as_ref().unwrap().approximate);
+
+        // 组件报 online=false 时（设备休眠）也继续沿用，否则卡片会跳回「已连接」。
+        let mut asleep: halo_worker::Reading = serde_json::from_value(json!({
+            "key": "keyboard", "name": "ROG 影魔键盘", "kind": "keyboard",
+            "level": null, "charging": null, "online": false,
+            "vid": 0x0B05, "pid": 0x1AD0, "usb_instance": INSTANCE,
+            "fresh": true, "age_ms": 0
+        }))
+        .unwrap();
+        asleep.sampled_at = Some(later);
+        let sleeping = halo_worker::Snapshot {
+            generation: 3,
+            observed: later,
+            devices: vec![asleep],
+        };
+        let third = merge_enhanced(&devices, &sleeping, &second, now, later).unwrap();
+        assert_eq!(third[0].battery, Some(100));
+        assert!(third[0].reading.as_ref().unwrap().approximate);
+        assert_eq!(third[0].reading.as_ref().unwrap().charging, None);
+
+        // 超过 15 分钟的旧读数不再沿用。
+        let stale = later + LAST_KNOWN_FOR + Duration::from_secs(1);
+        let empty_again = halo_worker::Snapshot {
+            generation: 4,
+            observed: stale,
+            devices: Vec::new(),
+        };
+        assert!(merge_enhanced(&devices, &empty_again, &third, now, stale).is_none());
     }
 
     #[test]
@@ -1073,5 +1222,40 @@ mod tests {
                 device.name, device.id, device.battery
             );
         }
+    }
+
+    #[test]
+    fn carries_last_known_receiver_battery_then_forgets_it() {
+        let now = Instant::now();
+        let mut receiver = Device::default();
+        receiver.id = r"usb:USB\VID_1234&PID_5678\CARRY".into();
+        receiver.name = "测试接收器".into();
+        receiver.kind = DeviceKind::Receiver24G;
+        receiver.connected = true;
+        receiver.battery = Some(90);
+        receiver.reading = Some(BatteryReading::new(
+            90,
+            BatterySource::UsbReceiver,
+            now - Duration::from_secs(5),
+            Some(false),
+        ));
+        let mut known = BTreeMap::new();
+        let fresh = carry_last_known(vec![receiver.clone()], &mut known, now);
+        assert_eq!(fresh[0].battery, Some(90));
+        assert_eq!(fresh[0].reading.as_ref().unwrap().approximate, false);
+
+        let mut silent = receiver.clone();
+        silent.battery = None;
+        silent.reading = None;
+        let carried = carry_last_known(vec![silent.clone()], &mut known, now + Duration::from_secs(30));
+        assert_eq!(carried[0].battery, Some(90));
+        assert_eq!(carried[0].reading.as_ref().unwrap().approximate, true);
+        assert_eq!(carried[0].reading.as_ref().unwrap().charging, Some(false));
+
+        // 窗口是 15 分钟：700 秒仍在窗口内，超过才忘掉。
+        let kept = carry_last_known(vec![silent.clone()], &mut known, now + Duration::from_secs(700));
+        assert_eq!(kept[0].battery, Some(90));
+        let dropped = carry_last_known(vec![silent], &mut known, now + Duration::from_secs(901));
+        assert_eq!(dropped[0].battery, None);
     }
 }

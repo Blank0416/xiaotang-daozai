@@ -1054,6 +1054,8 @@ pub struct App {
     pub(crate) volume_quiet_until: f64,
     /// 音量条填充的缓动量（0..1），让数值变化有「量感」。
     pub(crate) volume_a: f32,
+    /// 系统侧改音量（快捷键/系统面板）时让音量条直接到位，缓动只留给拖动。
+    pub(crate) volume_snap: bool,
     pub(crate) music_volume_ui: Option<(u32,bool)>,
     pub(crate) music_volume_quiet_until: f64,
     pub(crate) music_volume_open: bool,
@@ -1269,6 +1271,7 @@ impl App {
             volume_ui: None,
             volume_quiet_until: 0.0,
             volume_a: 0.0,
+            volume_snap: false,
             music_volume_ui: None,
             music_volume_quiet_until: 0.0,
             music_volume_open: false,
@@ -1332,6 +1335,7 @@ impl App {
             provider: mail::Provider::Qq,
             custom: None,
             enabled: true,
+            use_windows_proxy: false,
         }];
         self.mail_event(mail::Event::Mail {
             new: true,
@@ -1887,6 +1891,9 @@ impl App {
         }
         if self.t >= self.volume_quiet_until {
             if let Some(v) = env.volume {
+                if self.volume_ui != Some(v) {
+                    self.volume_snap = true;
+                }
                 self.volume_ui = Some(v);
             }
         }
@@ -4521,6 +4528,19 @@ impl App {
         }
     }
 
+    /// 底部图标行贴着岛体底边，而底边是大圆角：算出这一行左右两端各要让出的宽度。
+    /// 行底距岛体底 `3` 点（图标高 18、中心 dot_y=H-12），圆角在该高度内缩
+    /// `radius - sqrt(radius² - (radius-3)²)`，展开时最多约 19 点。
+    fn bottom_row_inset(&self) -> f32 {
+        if self.side() || self.effective_minimal() { return 0.0; }
+        let pc = anim::clamp01(self.progress());
+        let k = (self.w.pos / PW).clamp(0.3, 1.1);
+        let radius = lerp(12.5, RAD * k.min(1.0), pc);
+        let d = 3.0_f32;
+        if radius <= d { return 0.0; }
+        radius - (radius * radius - (radius - d) * (radius - d)).max(0.0).sqrt()
+    }
+
     fn nav(&mut self, c: &Card) {
         let all_pages:Vec<_>=self.navigation_pages().collect();
         if all_pages.len()<2 { return; }
@@ -4559,21 +4579,45 @@ impl App {
         let start=current.saturating_sub(max_slots/2).min(all_pages.len().saturating_sub(max_slots));
         let pages=&all_pages[start..(start+max_slots).min(all_pages.len())];
         let dot_width=|page:usize|self.dots.get(page).map_or(if page==self.page {16.0}else{4.0},|dot|dot.pos);
-        let gap = if shortcuts { 3.0 } else { 4.0 };
-        let dot_scale = if shortcuts { 0.75 } else { 1.0 };
-        let dot_size = 4.0 * dot_scale;
+        let mut gap = if shortcuts { 3.0 } else { 4.0 };
+        let mut dot_scale = if shortcuts { 0.75 } else { 1.0 };
         let dot_y = if shortcuts {
             self.page_height.pos - PAGE_SHORTCUT_ROW_H / 2.0
         } else {
             self.page_height.pos - 7.2
         };
         // 图标和页码点共用底部一行，按可见页面的数量整体居中。
-        let dots_width = pages.iter().copied().map(dot_width).sum::<f32>() * dot_scale
+        let dots_at = |scale: f32, gap: f32| pages.iter().copied().map(dot_width).sum::<f32>() * scale
             + gap * (pages.len() - 1) as f32;
-        let shortcut_slot = 26.0;
-        let group_gap = 14.0;
+        let mut shortcut_slot = 26.0;
+        let mut group_gap = 14.0;
+        let mut icon_scale = 1.0;
+
+        let inset = if shortcuts { self.bottom_row_inset() } else { 0.0 };
+        // 缩放岛体时面板可能比设计宽度窄，这一行也必须跟着收，不能按 PW 硬排。
+        let dock_width = self.w.pos.clamp(160.0, PW);
+        if shortcuts {
+            // 这一行在岛体底部圆角之内才有地方站：放不下时先压页码点，
+            // 再压组间距，最后才收图标槽宽并等比缩小图标。
+            let allowed = (dock_width - 2.0 * (inset + 2.0)).max(120.0);
+            let row_at = |scale: f32, gap: f32, group: f32, slot: f32| {
+                dots_at(scale, gap) + slot * pages.len() as f32 + group
+            };
+            if row_at(dot_scale, gap, group_gap, shortcut_slot) > allowed {
+                dot_scale = 0.6;
+                gap = 2.0;
+            }
+            if row_at(dot_scale, gap, group_gap, shortcut_slot) > allowed {
+                group_gap = 9.0;
+            }
+            shortcut_slot = ((allowed - dots_at(dot_scale, gap) - group_gap) / pages.len() as f32)
+                .clamp(18.0, 26.0);
+            icon_scale = (shortcut_slot / 26.0).clamp(0.72, 1.0);
+        }
+        let dot_size = 4.0 * dot_scale;
+        let dots_width = dots_at(dot_scale, gap);
         let shortcut_width = if shortcuts { shortcut_slot * pages.len() as f32 + group_gap } else { 0.0 };
-        let mut x = (PW - dots_width - shortcut_width) / 2.0;
+        let mut x = ((dock_width - dots_width - shortcut_width) / 2.0).max(inset);
         let mut clicked = None;
         if shortcuts {
             let row_width = dots_width + shortcut_width;
@@ -4594,8 +4638,9 @@ impl App {
                     (paint::mix(Color32::from_gray(174), theme::WHITE, hover),
                         Color32::from_white_alpha((hover * 25.0) as u8))
                 };
-                row.fill(center - 10.5, dot_y - 9.0, 21.0, 18.0, 5.0, bg);
-                let icon=row.scaled(center, dot_y, 1.0 - 0.08 * press);
+                row.fill(center - 10.5 * icon_scale, dot_y - 9.0 * icon_scale,
+                    21.0 * icon_scale, 18.0 * icon_scale, 5.0 * icon_scale, bg);
+                let icon=row.scaled(center, dot_y, icon_scale * (1.0 - 0.08 * press));
                 if page<PAGE_NAMES.len() {
                     paint::page_shortcut_icon(&icon, page, center, dot_y, ink);
                 } else {

@@ -173,7 +173,12 @@ fn battery_percent(percent:u8,reading:Option<&BatteryReading>)->String {
     format!("{marker}{percent}%")
 }
 fn battery_label(device:&Device)->String {
-    device.battery.map_or_else(||crate::tr!("未上报电量", "Battery unknown").into(),|percent|battery_percent(percent,device.reading.as_ref()))
+    let percent=device.battery.map_or_else(||crate::tr!("未上报电量", "Battery unknown").into(),|percent|battery_percent(percent,device.reading.as_ref()));
+    match charge_state(device,None) {
+        Some(true)=>crate::tr!("{percent} · 充电中", "{percent} · charging";),
+        Some(false)=>crate::tr!("{percent} · 使用电池", "{percent} · on battery";),
+        None=>percent,
+    }
 }
 
 /// 百分比（充电时前面带闪电）。centered 时整组以 x 居中，否则从 x 左对齐。返回总宽。
@@ -422,6 +427,10 @@ impl App {
             reading(&tc,cx,pct_y+rise,pct,device,fx.as_ref(),self.t,true,enter,true,linked);
             let label=tc.fit(&device.name,name,W::Regular,col_w-2.0);
             tc.centered_text(cx,name_y+rise,&label,name,W::Regular,if hover{theme::WHITE}else{theme::DIM},H::Center);
+            // 有电量时也要看得出在充电：名称下面补一行小字，充电流光只有环上一条线。
+            if charge_state(device,fx.as_ref())==Some(true) {
+                tc.centered_text(cx,name_y+13.0+rise,crate::tr!("充电中", "Charging"),8.5,W::Regular,theme::CYAN,H::Center);
+            }
             if hit.clicked() {self.wireless_focus=Some(device.id.clone());}
         }
         if pages>1 {

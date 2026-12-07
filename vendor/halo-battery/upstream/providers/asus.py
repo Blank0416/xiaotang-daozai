@@ -252,6 +252,11 @@ OMNI_KEYBOARDS: Dict[int, Tuple[str, int]] = {
     # G-Helper has no entry for it yet, so it takes the family default byte 6 -
     # unverified until the reporter's test build is read
     0x1CEA: ("ROG Strix Morph 96 Wireless", 6),
+    # 2026-12-02 measured on the reporter's own Falcata through its SpeedNova 8K
+    # receiver: paired id 1C31 answers 02 12 01 with 100 in byte 6 and 1 in byte 9
+    # (charging). The same keyboard on its cable (0B05:1C2F) answers the mi_01 channel
+    # with a different layout, so only the receiver path is mapped here.
+    0x1C31: ("ROG 影魔键盘", 6),
 }
 
 # G-Helper at f62d584, app/Peripherals/Mouse/Models/HarpeIIAce.cs and
@@ -571,17 +576,27 @@ class AsusProvider(Provider):
             # A partial pair record must not authorize a model-specific query.
             pids = parse_pairs(r) if r is not None and len(r) == OMNI_PACKET_LENGTH else []
             self._diag.append("  paired: " + (" ".join(f"{p:04x}" for p in pids) or "none"))
-            if SPEEDNOVA_KEYBOARD_PID not in pids:
-                continue
+            # The captured Azoth 96 HE keeps its own id; every other keyboard family
+            # reached through this receiver is read with the byte OMNI_KEYBOARDS names
+            # for its paired id (2026-12-02: the Falcata answers 02 12 01 with the level
+            # in byte 6, the same shape the Azoth uses).
+            if SPEEDNOVA_KEYBOARD_PID in pids:
+                keyboard, battery_byte = SPEEDNOVA_KEYBOARD_NAME, 6
+            else:
+                keyboard = next((p for p in pids if p in OMNI_KEYBOARDS), None)
+                if keyboard is None:
+                    continue
+                battery_byte = OMNI_KEYBOARDS[keyboard][1]
             keyboard_receivers.add(instance)
             if OMNI_KEYBOARD not in cols:
                 continue
-            self._diag.append(f"  keyboard {SPEEDNOVA_KEYBOARD_NAME} pid={SPEEDNOVA_KEYBOARD_PID:04x}")
+            self._diag.append(f"  keyboard pid={keyboard:04x} byte={battery_byte}")
             r = self._ask(cols[OMNI_KEYBOARD], OMNI_KEYBOARD_REQUEST, is_omni_keyboard_reply,
                           OMNI_PACKET_LENGTH)
-            res = self._parsed(r, lambda r: parse_omni_keyboard(r, 6))
+            res = self._parsed(r, lambda r: parse_omni_keyboard(r, battery_byte))
             if res is not None:
-                out.append((SPEEDNOVA_KEYBOARD_NAME, "keyboard", res))
+                out.append((OMNI_KEYBOARDS.get(keyboard, (SPEEDNOVA_KEYBOARD_NAME, 0))[0],
+                            "keyboard", res))
         return out, keyboard_receivers
 
     def _read_headset(self, path, request=HEADSET_REQUEST,

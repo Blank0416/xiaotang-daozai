@@ -58,7 +58,11 @@ from .base import hexdump
 
 PID = 0x057A
 V3_PRO_PID = 0x0577      # #519: same collections on interface 5
-PIDS = (PID, V3_PRO_PID)
+# #519 follow-up: the Xbox edition of the V3 Pro (1532:0a55, "BlackShark V3 Pro
+# Xbox HID") publishes the same four collections on interface 5 and answers these
+# frames too — measured on a real dongle, battery class 0x21 replied 0x3a (58 %).
+V3_PRO_XBOX_PID = 0x0A55
+PIDS = (PID, V3_PRO_PID, V3_PRO_XBOX_PID)
 USAGE_PAGE = 0xFF14
 USAGE = 0x0001
 
@@ -79,7 +83,9 @@ KIND_REPLY = 0x01
 KIND_PUSH = 0x02
 NOT_READY = 0xFF
 
-REFRESH_S = 300.0       # the longest silence before asking again
+REFRESH_S = 30.0        # the longest silence before asking again
+MISS_RETRY_S = 20.0     # a missed answer is usually the headset idling, not gone
+MISS_RETRY_BACKOFF_S = 60.0  # second miss in a row; then give it the full REFRESH_S
 ATTEMPTS = 3            # queries per ask, like the few Synapse sends after a connect
 RETRY_S = 0.7           # between them; OpenRazer's re-query waits the same
 LINK_SETTLE_S = 0.6     # after a link-up push, before the first query
@@ -134,6 +140,7 @@ class Session:
         self._woken = False         # the wake frames went out on this link
         self._link_up = False       # a link-up push was seen and not acted on yet
         self._next_query = 0.0      # time.monotonic() of the next query
+        self._misses = 0            # asks in a row that got no battery value
 
     def close(self) -> None:
         try:
@@ -195,10 +202,19 @@ class Session:
             self._listen(REPLY_WAIT_S, diag)
             if self.level is not None:
                 self._woken = True
+                self._misses = 0
                 return
         diag.append("    no battery reply (headset off, or the link is not up yet)")
         self._woken = False
-        self._next_query = time.monotonic() + REFRESH_S
+        # One miss is normal (the headset idles between reports): retry soon instead of
+        # leaving the card empty for the whole REFRESH_S window.
+        self._misses += 1
+        if self._misses == 1:
+            self._next_query = time.monotonic() + MISS_RETRY_S
+        elif self._misses == 2:
+            self._next_query = time.monotonic() + MISS_RETRY_BACKOFF_S
+        else:
+            self._next_query = time.monotonic() + REFRESH_S
 
     def poll(self, diag: List[str]) -> Tuple[Optional[int], bool]:
         """-> (level, charging); the level is None while the headset gives none.

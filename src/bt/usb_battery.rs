@@ -12,7 +12,7 @@ use std::{
 };
 
 const MAX_READS: usize = 4;
-const POLL_INTERVAL: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_secs(20);
 const RETRY_INTERVAL: Duration = Duration::from_secs(20);
 
 type Read = fn(&str, BatteryProtocol) -> Option<(u8, Option<bool>)>;
