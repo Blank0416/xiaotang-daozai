@@ -95,6 +95,7 @@ fn frame(
                         card.rect(16.0, 42.0, 387.0, canvas.height),
                         theme(),
                         LiveOptions {
+                            interaction_interval: Duration::from_secs_f64(1.0 / 144.0),
                             now: DateTime::from_timestamp_millis(
                                 START * 1000 + (time * 1000.0).round() as i64,
                             )
@@ -154,6 +155,42 @@ fn plugin_canvas_hover_hint_stays_inside_the_canvas() {
 }
 
 #[test]
+fn plugin_canvas_hover_details_fit_even_when_the_page_is_short() {
+    let canvas = Arc::new(Canvas::parse(json!({
+        "height": 80,
+        "nodes": [{"rect":[364,0,23,25], "fill":"$card", "hit":{"action":"show"},
+            "hover":{"details":["设备状态","电量充足","最近已连接","第四行","第五行"]}}]
+    })).unwrap());
+    let ctx = egui::Context::default();
+    theme::load_fonts(&ctx);
+    let (output, result) = frame(&ctx, &canvas, 1.0, 1, vec![Event::PointerMoved(pos2(397.0, 50.0))], true);
+    let area = Rect::from_min_max(pos2(16.0, 42.0), pos2(403.0, 122.0));
+    let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if ["设备状态", "电量充足", "最近已连接", "第五行"]
+            .iter().any(|label| text.galley.text().starts_with(label)) => {
+            assert!(area.contains_rect(shape.clip_rect) && shape.clip_rect.contains_rect(text.visual_bounding_rect()));
+            Some(text.galley.text())
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(&texts[..2], &["设备状态", "电量充足"]);
+    assert_eq!(texts.len(), 3);
+    assert!(texts[2].ends_with('…'));
+    assert!(result.hit.is_none());
+}
+
+#[test]
+fn high_refresh_keeps_canvas_loop_at_30_hz() {
+    let canvas = Arc::new(Canvas::parse(json!({"height":80,"nodes":[
+        {"circle":[20,20,10],"fill":"#FFFFFF","loop":{"kind":"pulse","period_ms":800}}
+    ]})).unwrap());
+    let ctx = egui::Context::default();
+    theme::load_fonts(&ctx);
+    let (_, result) = frame(&ctx, &canvas, 0.0, 1, vec![], true);
+    assert_eq!(result.repaint_after, Some(Duration::from_nanos(33_333_334)));
+}
+
+#[test]
 fn plugin_canvas_live_demo_shows_rolling_digits_and_scrolls_inside_the_group() {
     let runtime = rquickjs::Runtime::new().unwrap();
     let js = rquickjs::Context::full(&runtime).unwrap();
@@ -181,7 +218,7 @@ fn plugin_canvas_live_demo_shows_rolling_digits_and_scrolls_inside_the_group() {
     }
     let (output, result) = frame(&ctx, &canvas, 1.0, 1, vec![], true);
     assert!(result.animating);
-    assert_eq!(result.repaint_after, Some(Duration::from_nanos(16_666_667)));
+    assert_eq!(result.repaint_after, Some(Duration::from_secs_f64(1.0 / 144.0)));
     consume(&output);
     let (output, result) = frame(&ctx, &canvas, 1.12, 1, vec![], true);
     assert!(result.animating);
@@ -309,6 +346,7 @@ fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_stays_idle() {
                                 accent: None,
                             },
                             LiveOptions {
+                                interaction_interval: crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
                                 now: DateTime::from_timestamp(START, 0).unwrap(),
                                 revision: 1,
                                 allow_action: false,

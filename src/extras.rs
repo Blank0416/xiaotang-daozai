@@ -194,7 +194,9 @@ pub(crate) fn device_icon(c: &Card, kind: crate::bt::DeviceKind, x: f32, y: f32,
     device_icon_tinted(c,kind,x,y,size,Color32::WHITE);
 }
 pub(crate) fn device_icon_tinted(c: &Card, kind: crate::bt::DeviceKind, x: f32, y: f32, size: f32, tint: Color32) {
-    let icon=device_icon_source(kind);
+    monochrome_icon(c,device_icon_source(kind),x,y,size,tint);
+}
+fn monochrome_icon(c:&Card,icon:egui::ImageSource<'static>,x:f32,y:f32,size:f32,tint:Color32) {
     let rect=c.rect(x,y,size,size);
     let egui::ImageSource::Bytes{uri,bytes}=icon else{return};
     let pixels=(rect.width()*c.ui.ctx().pixels_per_point()).ceil() as u32;
@@ -223,9 +225,9 @@ fn notice_icon(c:&Card,x:f32,y:f32,a:&Alert) {
         },
         "大写锁定"=>{
             let ink=if a.body=="已开启"{theme::GREEN}else{theme::GRAY};
-            c.poly(&[(x-8.0,y-1.0),(x,y-9.0),(x+8.0,y-1.0)],ink);
-            c.fill(x-3.0,y-1.5,6.0,6.5,0.5,ink);
-            c.fill(x-4.0,y+7.0,8.0,2.0,0.8,ink);
+            const SVG:&[u8]=concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d=""#,include_str!("../assets/settings-icons/caps-lock.path"),r#""/></svg>"#).as_bytes();
+            let icon=egui::ImageSource::Bytes{uri:"bytes://caps-lock.svg".into(),bytes:SVG.into()};
+            monochrome_icon(c,icon,x-12.0,y-12.0,24.0,ink);
         },
         "键盘输入语言"=>{
             c.stroke(x-10.0,y-8.5,20.0,17.0,4.0,1.2,theme::GRAY);
@@ -347,7 +349,7 @@ impl App {
     }
 
     pub(crate) fn health_badges(&self)->Vec<HealthReminder> {
-        if self.fullscreen_hidden || !self.module_on(crate::app::WATER_PAGE){return Vec::new();}
+        if !self.settings.notifications || self.fullscreen_hidden || !self.module_on(crate::app::WATER_PAGE){return Vec::new();}
         HealthReminder::ALL.into_iter().filter(|kind|self.health_pending[*kind as usize]
             && (match kind {HealthReminder::Water=>self.water.remind,HealthReminder::Sit=>self.settings.sit_remind})
             && (self.open || !self.notice.as_ref().is_some_and(|a|a.health()==Some(*kind)))).collect()
@@ -489,7 +491,7 @@ impl App {
             (reminder_module(&a.title).is_some_and(|page|!self.module_on(page))
                 || mail_invitation(&a.title,&a.body)&&!self.module_on(crate::app::MAIL_PAGE)) {return;}
         if let Some(kind)=a.health() {
-            if self.health_pending[kind as usize]{return;}
+            if !self.settings.notifications || self.health_pending[kind as usize]{return;}
             self.health_pending[kind as usize]=true;
             crate::model::save_health_pending(self.health_pending);
         }
@@ -833,12 +835,15 @@ impl App {
             }else{
                 let label=if is_focus{crate::tr!("开始", "Start")}else if is_power{crate::tr!("知道了", "Got it")}else{crate::tr!("查看", "View")};
                 if notice_button(&nc,257.0,12.0,60.0,label,"notice-action"){
-                    self.notice=None;if is_power{return;}if is_focus{self.pomo.running=true;}else if a.page<6{
+                    self.notice=None;if is_power{return;}if is_focus{
+                        self.pomo.completion_pending=false;
+                        self.pomo.running=true;
+                    }else if a.page<6{
                         self.show_page(a.page);
                         if a.page==4 {
                             let order=self.todos.display_order(&self.today);
                             if let Some(index)=order.iter().position(|&i|self.todos.items[i].text==a.body && !self.todos.items[i].done_for(&self.today)){
-                                self.todo_first=index.min(order.len().saturating_sub(3));
+                                self.todo_first=index;
                             }
                         }
                     }else{self.settings_tab=6;self.open_settings();}
@@ -2190,7 +2195,7 @@ impl App {
             // 侧栏边框已去掉，这里是唯一的一条：浅色模式一条淡线，深色模式不画线，靠两块底色区分。
             style.visuals.widgets.noninteractive.bg_stroke=if dark{egui::Stroke::NONE}else{egui::Stroke::new(1.0,Color32::from_rgb(226,229,234))};
             ctx.set_style(style);
-            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark{egui::SystemTheme::Dark}else{egui::SystemTheme::Light}));
+            self.window_layout().apply_theme(ctx,dark);
             if self.settings.settings_theme==crate::settings_theme::SettingsTheme::System {
                 ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
@@ -2441,6 +2446,7 @@ impl App {
                                 self.module_on(crate::app::QUOTA_PAGE),&mut self.quota.config.compact);
                             if before!=self.quota.config.compact {self.quota.config.save();}
                         });
+                        #[cfg(feature="sdk-js")] self.plugins.settings(ui,"pages",true);
                         settings_label(ui,crate::tr!("功能页面", "Feature Pages"));
                         settings_card(ui,|ui|{
                             #[cfg(feature = "sdk-js")]
@@ -2566,6 +2572,34 @@ impl App {
                                 }
                             });
                         });
+                        #[cfg(windows)]
+                        {
+                            settings_label(ui,crate::tr!("系统托盘", "System tray"));
+                            settings_card(ui,|ui|{
+                                let before=self.settings.show_tray_shortcut;
+                                setting_row(ui,crate::tr!("在岛上显示托盘按钮", "Show tray button on the island"),
+                                    "",&mut self.settings.show_tray_shortcut);
+                                if self.settings.show_tray_shortcut!=before {ctx.request_repaint_of(egui::ViewportId::ROOT);}
+                                ui.separator();
+                                crate::settings_window::hidden_icons_action(ui);
+                            });
+                        }
+                        #[cfg(windows)]
+                        settings_card(ui, |ui| {
+                            setting_row(ui, crate::tr!("鼠标穿透", "Mouse click-through"),
+                                crate::tr!("开启后，按住下方快捷键再点击，可操作岛仔下方的应用。", "Enable to hold the key below and click through to the app behind Daozai."),
+                                &mut self.mouse_passthrough_enabled);
+                            ui.separator();
+                            let key = &mut self.settings.mouse_passthrough_key;
+                            settings_control_row(ui, crate::tr!("鼠标穿透快捷键", "Click-through key"), 122.0, |ui| {
+                                egui::ComboBox::from_id_salt("mouse-passthrough-key").width(100.0)
+                                    .selected_text(key.name()).show_ui(ui, |ui| {
+                                        for &(name, choice) in crate::model::MousePassthroughKey::CHOICES {
+                                            ui.selectable_value(key, choice, name);
+                                        }
+                                    }).response
+                            });
+                        });
                         settings_label(ui,crate::tr!("设置页外观", "Settings Appearance"));
                         settings_card(ui,|ui|{
                             use crate::settings_theme::SettingsTheme;
@@ -2613,6 +2647,8 @@ impl App {
                             if a!=enabled{self.pending.push(Cmd::SetAutostart(a));}
                             ui.separator();
                             setting_row(ui,crate::tr!("全屏时隐藏", "Hide in Full Screen"),crate::tr!("全屏隐藏岛仔，健康提醒静默保留", "Hide Daozai during full-screen activity. Health alerts stay quiet."),&mut self.settings.hide_fullscreen);
+                            ui.separator();
+                            setting_row(ui,crate::tr!("游戏全屏防误触", "Full-Screen Game Protection"),crate::tr!("识别到同屏全屏游戏时收起岛仔，鼠标经过也不会展开", "Keep Daozai closed while a full-screen game is active on this display."),&mut self.settings.fullscreen_game_guard);
                             ui.separator();
                             #[cfg(windows)]
                             let supported = crate::native::Window::capture_exclusion_supported();
@@ -3376,6 +3412,13 @@ impl App {
                             ui.horizontal(|ui|{
                                 ui.label(egui::RichText::new(crate::tr!("版本 {}", "Version {}";env!("CARGO_PKG_VERSION"))).size(13.0));
                                 ui.add_space(8.0);
+                                let toggle = ui.add_enabled(crate::updates::AUTO_UPDATE_AVAILABLE, egui::Checkbox::new(
+                                    &mut self.settings.auto_update, crate::tr!("自动更新", "Automatic updates")));
+                                if toggle.changed() {
+                                    self.updates.set_auto_update(self.settings.auto_update);
+                                }
+                                toggle.on_hover_text(crate::tr!("后台下载，从托盘退出岛仔时安装，下次打开即生效。", "Download updates in the background and install when you quit from the tray."))
+                                    .on_disabled_hover_text(crate::tr!("自动更新仅在 Windows 正式版中可用。", "Automatic updates are available in Windows release builds."));
                                 ui.vertical(|ui|self.updates.ui(ui));
                             });
                             ui.label(egui::RichText::new(crate::tr!("桌面顶部的音乐、专注、提醒与日程小助手。", "Music, focus timers, alerts, and your calendar at the top of your desktop.")).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));

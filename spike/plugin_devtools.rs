@@ -192,8 +192,6 @@ impl LocalPlugins {
         if package.manifest.id != id || previous.runtime != package.manifest.runtime {
             return Err(fail("已安装插件的 ID 和运行环境须保持一致"));
         }
-        #[cfg(windows)]
-        let previous_network = previous.network.clone();
         if previous.source_kind() != package.manifest.source_kind() {
             record.source_grant = None;
         }
@@ -202,32 +200,17 @@ impl LocalPlugins {
         {
             record.device_use_granted &= package.manifest.declares_device_use();
             record.codex_tasks_granted &= package.manifest.has_capability("codex.tasks");
+            record.selection_shortcut = None;
         }
         record.package = Some(package);
-        #[cfg(windows)]
-        let previous_secret = {
-            let scope_changed = match (previous_network.as_ref(), record.network()) {
-                (Some(before), Some(after)) => !before.same_authorization(after),
-                (None, None) => false,
-                _ => true,
-            };
-            let mut secret = None;
-            if scope_changed || record.source_grant().is_none() {
-                record.source_grant = None;
-                if previous_network.is_some_and(|network| network.credential.is_some()) {
-                    secret = source_https::load_secret(id)?;
-                    source_https::delete_secret(id)?;
-                }
-            }
-            secret
-        };
-        if let Err(error) = self.put(id, record) {
-            #[cfg(windows)]
-            if let Some(secret) = previous_secret {
-                source_https::save_secret(id, &secret)?;
-            }
-            return Err(error);
+        if !record.package.as_ref().unwrap().manifest.has_capability("quota.read") {
+            record.quota_accounts.clear();
         }
+        record.launch_apps.clear();
+        #[cfg(windows)]
+        self.put_source_update(id, record)?;
+        #[cfg(not(windows))]
+        self.put(id, record)?;
         self.forget_view(id);
         self.restore_pins();
         Ok(())
@@ -241,6 +224,8 @@ pub(super) struct MockInput {
     #[serde(default)]
     pub(super) storage: Value,
     pub(super) now: Option<i64>,
+    #[serde(rename = "inputState")]
+    pub(super) input_state: Option<crate::input::PluginInputState>,
     pub(super) sources: Option<BTreeMap<String, Value>>,
 }
 

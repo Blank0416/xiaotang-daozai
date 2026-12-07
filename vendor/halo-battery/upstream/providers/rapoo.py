@@ -84,7 +84,8 @@ VT9_PRO_MINI_RECEIVER = 0x1861
 GAMING_RECEIVER = 0x146E
 # A HUB 的 07 号通知，同一布局已在 VT3S 的 FF00:0002 上实测。
 # https://github.com/wushuai0802/myfinder-device-battery/issues/120
-PASSIVE_VT = {0x1411: "雷柏 VT3S", 0x1417: "雷柏 VT3 MAX", 0x1466: "雷柏 VT9 V2"}
+PASSIVE_VT = {0x1411: "雷柏 VT3S", 0x1412: "雷柏 VT3", 0x1417: "雷柏 VT3 MAX", 0x1421: "雷柏 VT3S Max",
+              0x1452: "雷柏 VT6 Max", 0x1466: "雷柏 VT9 V2"}
 VT7_CABLE = 0x4613         # ... and the same mouse on its charging cable
 V700DIY_KEYBOARD = 0x4824  # the keyboard on its cable / plugged in
 V700DIY_RECEIVER = 0x1924  # ... and its own 2.4 GHz receiver

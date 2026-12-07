@@ -1,4 +1,82 @@
 use super::*;
+
+#[cfg(windows)]
+#[test]
+fn selection_event_requires_grant_and_only_reaches_the_active_plugin() -> Result<()> {
+    use plugin_selection::{Shortcut, MAX_AGE};
+
+    let root = std::env::temp_dir().join(format!(
+        "daozai-selection-grant-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    ));
+    let installed = root.join("installed");
+    let mut host = LocalPlugins::open(installed.clone());
+    let id = "example.selected";
+    let other = "example.other";
+    for id in [id, other] {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+        fs::write(dir.join("main.js"), r#"
+            function refresh() { return {status: {state: "idle", label: "Selection"}}; }
+            function event(i) {
+                const result = refresh();
+                if (i.event.name === "selection.triggered") result.status.summary = i.event.text;
+                return result;
+            }
+        "#)?;
+        let path = dir.join("plugin.json");
+        let manifest = json!({
+            "id": id, "name": "Selection", "author": "Example", "version": "1.0.0",
+            "api": 1, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+            "owner": "status", "capabilities": ["status.page", "event", "selection.read"],
+            "events": ["selection.triggered"], "dataVersion": 1, "permissions": {}, "settings": [],
+        });
+        let mut invalid = manifest.clone();
+        invalid["capabilities"] = json!(["status.page", "event"]);
+        assert!(Manifest::decode(&invalid.to_string()).is_err());
+        fs::write(&path, manifest.to_string())?;
+        host.install(&path)?;
+        host.enable(id, true)?;
+    }
+
+    let text = "selected text";
+    let deliver = |host: &mut LocalPlugins, id: &str, when| {
+        host.deliver_selection(id.to_owned(), when, text.to_owned());
+    };
+    assert_eq!(host.selection_owner(), None);
+    deliver(&mut host, id, Instant::now());
+    assert!(!host.interactions.has_call(id));
+    assert!(!host.queue_host_event(id, EventName::SelectionTriggered, json!({"text": text})));
+    host.set_selection_shortcut(id, Some(Shortcut::CtrlAltT))?;
+    assert!(host.set_selection_shortcut(other, Some(Shortcut::CtrlTab)).is_err());
+    assert_eq!(LocalPlugins::open(installed).selection_owner(), Some((id.into(), Shortcut::CtrlAltT)));
+    deliver(&mut host, other, Instant::now());
+    deliver(&mut host, id, Instant::now() - MAX_AGE);
+    assert!(!host.interactions.has_call(other));
+    assert!(!host.interactions.has_call(id));
+    deliver(&mut host, id, Instant::now());
+    settle(&mut host, "2026-12-04");
+    assert_eq!(host.status_page(id).and_then(|(_, page, _)| page?.summary.as_deref()), Some(text));
+    assert_eq!(host.status_page(other).and_then(|(_, page, _)| page?.summary.as_deref()), None);
+    assert!(!host.interactions.has_call(id));
+
+    deliver(&mut host, id, Instant::now());
+    host.poll_selection(&eframe::egui::Context::default(), false);
+    assert!(!host.interactions.has_call(id));
+    deliver(&mut host, id, Instant::now());
+    host.enable(id, false)?;
+    assert!(!host.interactions.has_call(id));
+    assert_eq!(host.selection_owner(), None);
+    host.enable(id, true)?;
+    deliver(&mut host, id, Instant::now());
+    host.set_selection_shortcut(id, None)?;
+    assert!(!host.interactions.has_call(id));
+    assert_eq!(host.selection_owner(), None);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn settle(host: &mut LocalPlugins, today: &str) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
@@ -541,7 +619,12 @@ mod test_market {
         let fixture = Fixture::new()?;
         fixture.publish("1.0.0", false)?;
         let mut first: Value = serde_json::from_slice(&fs::read(&fixture.index)?)?;
-        let avatar_name = "avatar-author.png";
+        let mut avatar = Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1).write_to(&mut avatar, image::ImageFormat::Png)?;
+        let avatar = avatar.into_inner();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &avatar);
+        let hash: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        let avatar_name = format!("avatar-{hash}.png");
         first["plugins"][0]["presentation"] = json!({
             "official": true,
             "sample": true,
@@ -549,9 +632,6 @@ mod test_market {
             "author_avatar": avatar_name
         });
         let first = serde_json::to_vec(&first)?;
-        let mut avatar = Cursor::new(Vec::new());
-        image::RgbaImage::new(1, 1).write_to(&mut avatar, image::ImageFormat::Png)?;
-        let avatar = avatar.into_inner();
         let first_name = format!("plugin-{ID}-1.0.0.zip");
         let first_zip = fs::read(fixture.index.with_file_name(&first_name))?;
         fixture.publish("1.1.0", false)?;
@@ -568,7 +648,7 @@ mod test_market {
         ))?;
         let replies = [
             ("catalog.json", first, false),
-            (avatar_name, avatar.clone(), false),
+            (avatar_name.as_str(), avatar.clone(), false),
             (first_name.as_str(), first_zip.clone(), false),
             (first_name.as_str(), first_zip, false),
             ("catalog.json", second.clone(), false),
@@ -654,6 +734,26 @@ mod test_market {
             Some(Ok(_))
         ));
         assert_eq!(host.official_cover_is_material(&remote.entries[0]), Some(false));
+        // Freshly reopened client must not send a second request for the index,
+        // avatar or cover. The mock server's next request is reserved for install.
+        let mut reopened = LocalPlugins::open(storage.clone());
+        reopened.set_official_test_index(index_url.clone());
+        reopened.ensure_official_catalog();
+        assert!(!reopened.market_view_syncing(market_state::MarketView::Online));
+        let cached = reopened.market_catalog(true).unwrap();
+        assert!(reopened.official_avatar(&cached, &cached.entries[0]).is_none());
+        settle_market(&mut reopened);
+        assert_eq!(
+            reopened.official_avatar(&cached, &cached.entries[0]).unwrap().unwrap().bytes(),
+            avatar.as_slice()
+        );
+        assert!(reopened.official_cover(&cached, &cached.entries[0]).is_none());
+        settle_market(&mut reopened);
+        assert!(matches!(
+            reopened.official_cover(&cached, &cached.entries[0]),
+            Some(Ok(_))
+        ));
+        assert_eq!(reopened.official_cover_is_material(&cached.entries[0]), Some(false));
         host.market_action(true, ID)?;
         settle_market(&mut host);
         assert!(host.records[ID].official_market);
@@ -853,11 +953,11 @@ fn deadline_work_never_blocks_frames_or_starts_twice() -> Result<()> {
     host.enable(id, true)?;
     let start = Instant::now();
     host.tick(true, true, "2026-11-19");
-    let worker = host.jobs[id].result.thread().id();
+    let worker = host.jobs[id].worker.thread().id();
     assert_ne!(worker, std::thread::current().id());
     for _ in 0..10 {
         host.tick(true, true, "2026-11-19");
-        assert_eq!(host.jobs[id].result.thread().id(), worker);
+        assert_eq!(host.jobs[id].worker.thread().id(), worker);
     }
     assert!(
         start.elapsed() < Duration::from_millis(25),

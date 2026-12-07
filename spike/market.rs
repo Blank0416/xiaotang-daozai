@@ -219,7 +219,12 @@ impl Catalog {
     pub(super) fn sync_official(path: PathBuf, index: Url) -> Result<Self> {
         let bytes = download(&index, CATALOG_LIMIT)?;
         let mut catalog = Self::parse(path, Some(index.clone()), &bytes)?;
-        crate::model::atomic_write(&catalog.path, &bytes)?;
+        // Keep the existing cache when the official index has not changed.
+        if !bounded(&catalog.path, CATALOG_LIMIT)
+            .is_ok_and(|cached| cached.as_bytes() == bytes)
+        {
+            crate::model::atomic_write(&catalog.path, &bytes)?;
+        }
         if official_channel(&index).is_some()
             && catalog.entries.iter().any(|entry| catalog.published_at(&entry.id).is_none())
         {
@@ -237,7 +242,25 @@ impl Catalog {
                 }
             }
         }
+        if let Some(path) = catalog.sync_stamp_path() {
+            let _ = crate::model::atomic_write(&path, b"");
+        }
         Ok(catalog)
+    }
+
+    fn sync_stamp_path(&self) -> Option<PathBuf> {
+        self.official_index.as_ref()?;
+        let name = self.path.file_name()?.to_str()?;
+        Some(self.path.with_file_name(format!("{name}.last-sync")))
+    }
+
+    pub(super) fn recently_synced(&self, interval: Duration) -> bool {
+        self.sync_stamp_path()
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .filter(|info| info.is_file())
+            .and_then(|info| info.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed < interval)
     }
 
     pub(super) fn published_at(&self, id: &str) -> Option<DateTime<Utc>> {
@@ -335,11 +358,29 @@ impl Catalog {
         CoverPng::decode(bytes).ok()
     }
 
+    pub(super) fn image_cache_prefix(&self) -> Option<String> {
+        self.official_index.as_ref()?;
+        Some(format!("{}.image-v1-", self.path.file_name()?.to_str()?))
+    }
+
+    pub(super) fn image_cache_path(&self, key: &str) -> Option<PathBuf> {
+        if !valid_image_cache_key(key) {
+            return None;
+        }
+        Some(self.path.with_file_name(format!("{}{key}.cache", self.image_cache_prefix()?)))
+    }
+
     pub(super) fn has_image(&self, key: &str) -> bool {
         self.entries
             .iter()
             .any(|entry| entry.sha256 == key || entry.avatar_name() == Some(key))
     }
+}
+
+pub(super) fn valid_image_cache_key(key: &str) -> bool {
+    // 旧目录允许用固定作者名作头像文件名，重启后应重新读取同名的新图。
+    let hash = key.strip_prefix("avatar-").and_then(|name| name.strip_suffix(".png")).unwrap_or(key);
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn download_catalog_asset(index: &Url, name: &str, limit: u64) -> Result<Vec<u8>> {
@@ -388,23 +429,26 @@ fn download(url: &Url, limit: u64) -> Result<Vec<u8>> {
         .path()
         .split_once("/contents/")
         .ok_or_else(|| fail("集市下载地址无效"))?;
-    let agent = ureq::AgentBuilder::new()
-        .try_proxy_from_env(url.scheme() == "https")
-        .redirects(0)
+    let builder = if url.scheme() == "https" {
+        crate::updates::http_agent_builder().map_err(|message| fail(&message))?
+    } else {
+        ureq::AgentBuilder::new().try_proxy_from_env(false)
+    };
+    let agent = builder.redirects(0)
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(15))
         .build();
     let response = match market_request(&agent, url, "application/json").call() {
         Ok(response) => response,
-        Err(ureq::Error::Status(status, response)) => {
-            if gitee_rate_limited(status, response.into_reader()) {
-                if let Some(raw) = gitee_raw_url(url) {
-                    return download_gitee_raw(&agent, &raw, limit);
-                }
+        Err(error) => {
+            let (retry, detail) = market_failure(error);
+            let item = if path.ends_with(".zip") { "插件包" } else if path.ends_with(".json") { "集市目录" } else { "集市资源" };
+            if let Some(raw) = gitee_raw_url(url).filter(|_| retry) {
+                return download_gitee_raw(&agent, &raw, limit)
+                    .map_err(|error| fail(&format!("{item}下载失败（主接口{detail}，备用地址{error}）")));
             }
-            return Err(fail(&format!("集市服务返回 HTTP {status}")));
+            return Err(fail(&format!("{item}下载失败（{detail}）")));
         }
-        Err(_) => return Err(fail("无法连接集市，请检查网络后重试")),
     };
     if response.status() != 200 {
         return Err(fail("集市下载地址发生非预期跳转"));
@@ -424,6 +468,29 @@ fn market_request(agent: &ureq::Agent, url: &Url, accept: &str) -> ureq::Request
         .set("User-Agent", concat!("Daozai/", env!("CARGO_PKG_VERSION")))
         .set("Accept", accept)
         .set("Cache-Control", "no-cache")
+}
+
+fn market_failure(error: ureq::Error) -> (bool, String) {
+    use std::error::Error;
+    use ureq::ErrorKind;
+    match error {
+        ureq::Error::Status(status, response) => {
+            let retry = matches!(status, 502 | 503 | 504) || gitee_rate_limited(status, response.into_reader());
+            (retry, format!("返回 HTTP {status}"))
+        }
+        ureq::Error::Transport(error) => {
+            let timed_out = error.source().and_then(|cause| cause.downcast_ref::<io::Error>())
+                .is_some_and(|cause| matches!(cause.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
+            let (retry, message) = match error.kind() {
+                _ if timed_out => (true, "连接超时"),
+                ErrorKind::Dns => (true, "域名解析失败"),
+                ErrorKind::ConnectionFailed | ErrorKind::Io => (true, "网络连接失败"),
+                ErrorKind::InvalidProxyUrl | ErrorKind::ProxyConnect | ErrorKind::ProxyUnauthorized => (false, "代理连接失败，请检查代理设置"),
+                _ => (false, "网络请求失败"),
+            };
+            (retry, message.to_owned())
+        }
+    }
 }
 
 fn gitee_rate_limited(status: u16, body: impl Read) -> bool {
@@ -551,10 +618,7 @@ fn download_gitee_raw(agent: &ureq::Agent, raw: &Url, limit: u64) -> Result<Vec<
     let request = |url: &Url| {
         market_request(agent, url, "*/*")
             .call()
-            .map_err(|error| match error {
-                ureq::Error::Status(status, _) => fail(&format!("集市镜像返回 HTTP {status}")),
-                _ => fail("无法连接集市，请检查网络后重试"),
-            })
+            .map_err(|error| fail(&market_failure(error).1))
     };
     let response = request(raw)?;
     let response = if response.status() == 302 {
@@ -640,7 +704,7 @@ fn decode_zip(raw: &[u8], allow_material: bool) -> Result<Package> {
     }
     let manifest = Manifest::decode(&zip_text(&mut zip, "plugin.json", MANIFEST_LIMIT)?)?;
     supported(&manifest, allow_material)?;
-    let canvas = manifest.has_capability("status.canvas");
+    let canvas = manifest.supports_canvas_images();
     let font = manifest.has_capability("appearance.font");
     let pet_body = manifest.has_capability("appearance.pet-body");
     if canvas && raw.len() as u64 > CANVAS_ZIP_LIMIT {
